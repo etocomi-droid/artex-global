@@ -5,11 +5,16 @@
 // Provider configuration is read from the environment so the system runs with
 // any Anthropic- or OpenAI-format endpoint. If no key is configured, FromEnv
 // returns ok=false and the exploration engine stays idle (an LLM is required).
+//
+// Modified 2026-12-02 by Unlimited AM Inc. (VibeGuard): added
+// injectAnthropicPromptCache (Anthropic prompt caching) to quotaAwareTransport.
+// See MODIFICATIONS.md. Distributed under the GNU AGPL v3 (see LICENSE).
 package agent
 
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
@@ -345,6 +350,10 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 			req.Header.Set(t.sessionHeaderKey, sid)
 		}
 	}
+	// Prompt caching: tag the stable prefix (system + tools + latest turn) so
+	// repeated input is billed at the cheap cache rate instead of full input.
+	// Built in here (no external proxy needed). Fails open on any parse error.
+	injectAnthropicPromptCache(req)
 	// When LLM recording is on, the Recorder puts a Capture on the context so the
 	// raw wire bodies can be persisted. This is the only layer that still sees
 	// them: norma builds the request body internally and decodes the SSE response
@@ -376,6 +385,80 @@ func (t quotaAwareTransport) RoundTrip(req *http.Request) (*http.Response, error
 		resp.Status = "402 Payment Required"
 	}
 	return resp, nil
+}
+
+// injectAnthropicPromptCache adds prompt-caching breakpoints to an outgoing
+// Anthropic /v1/messages request so the stable prefix (tools + system) and the
+// latest turn are billed at the cache rate instead of full input. It only
+// touches Anthropic messages requests and fails open: any parse/marshal error
+// leaves the request exactly as it was. Replaces the former external gateway.
+func injectAnthropicPromptCache(req *http.Request) {
+	if req == nil || req.URL == nil || !strings.Contains(req.URL.Path, "/v1/messages") || req.GetBody == nil {
+		return
+	}
+	rc, err := req.GetBody()
+	if err != nil {
+		return
+	}
+	raw, err := io.ReadAll(rc)
+	_ = rc.Close()
+	if err != nil || len(raw) == 0 {
+		return
+	}
+	var body map[string]any
+	if err := json.Unmarshal(raw, &body); err != nil {
+		return
+	}
+	ephemeral := func() map[string]any { return map[string]any{"type": "ephemeral"} }
+	addTo := func(m map[string]any) bool {
+		if _, exists := m["cache_control"]; exists {
+			return false
+		}
+		m["cache_control"] = ephemeral()
+		return true
+	}
+	changed := false
+	// tools: last entry (stable across the whole run)
+	if tools, ok := body["tools"].([]any); ok && len(tools) > 0 {
+		if last, ok := tools[len(tools)-1].(map[string]any); ok {
+			changed = addTo(last) || changed
+		}
+	}
+	// system: a string becomes one cached text block; an array caches its last block
+	switch sys := body["system"].(type) {
+	case string:
+		if sys != "" {
+			body["system"] = []any{map[string]any{"type": "text", "text": sys, "cache_control": ephemeral()}}
+			changed = true
+		}
+	case []any:
+		if len(sys) > 0 {
+			if last, ok := sys[len(sys)-1].(map[string]any); ok {
+				changed = addTo(last) || changed
+			}
+		}
+	}
+	// messages: the last message's last content block (rolling per-turn cache)
+	if msgs, ok := body["messages"].([]any); ok && len(msgs) > 0 {
+		if last, ok := msgs[len(msgs)-1].(map[string]any); ok {
+			if content, ok := last["content"].([]any); ok && len(content) > 0 {
+				if blk, ok := content[len(content)-1].(map[string]any); ok {
+					changed = addTo(blk) || changed
+				}
+			}
+		}
+	}
+	if !changed {
+		return
+	}
+	out, err := json.Marshal(body)
+	if err != nil {
+		return
+	}
+	req.Body = io.NopCloser(bytes.NewReader(out))
+	req.ContentLength = int64(len(out))
+	req.Header.Set("Content-Length", fmt.Sprintf("%d", len(out)))
+	req.GetBody = func() (io.ReadCloser, error) { return io.NopCloser(bytes.NewReader(out)), nil }
 }
 
 // requestBodySnapshot copies an outgoing request body without consuming it.
